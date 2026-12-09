@@ -1,25 +1,21 @@
 import os
-import sys
 from bisect import bisect_right
 
 
 def dp_capacity(ws, vs, W):
-    # ws sorted ascending; bound each row by cumulative weight.
+    # ws sorted ascending; bound each row by cumulative weight. Cells above
+    # the running cumulative weight stay stale-low, so answer is max(dp).
     dp = [0] * (W + 1)
     cum = 0
     for w, v in zip(ws, vs):
         cum += w
         hi = W if cum > W else cum
-        # dp[c] = max(dp[c], dp[c-w] + v) for c = hi .. w
-        seg = dp[w:hi + 1]
-        cand = [x + v for x in dp[:hi + 1 - w]]
-        dp[w:hi + 1] = list(map(max, seg, cand))
-    # Cells above the running cumulative weight stay stale-low, so the
-    # answer is the max over all cells, not dp[W].
+        dp[w:hi + 1] = [a if a >= b + v else b + v
+                        for a, b in zip(dp[w:hi + 1], dp[:hi + 1 - w])]
     return max(dp)
 
 
-def dp_value(ws, vs, W, V):
+def dp_value(ws, vs, W, V, groups=None):
     # dp[x] = min weight achieving value x (capped at W+1 = unreachable).
     INF = W + 1
     dp = [INF] * (V + 1)
@@ -28,22 +24,22 @@ def dp_value(ws, vs, W, V):
     # has min weight P[k] for taking k of them (prefix sums, convex in k),
     # so the bounded transition newdp[x] = min_k dp[x-kv] + P[k] has a
     # monotone argmin and is done by divide and conquer.
-    groups = {}
-    for w, v in zip(ws, vs):
-        g = groups.get(v)
-        if g is None:
-            groups[v] = [w]
-        else:
-            g.append(w)
+    if groups is None:
+        groups = {}
+        for w, v in zip(ws, vs):
+            g = groups.get(v)
+            if g is None:
+                groups[v] = [w]
+            else:
+                g.append(w)
     cum = 0
     for v, grp in groups.items():
         if len(grp) == 1:
             w = grp[0]
             cum += v
             hi = V if cum > V else cum
-            seg = dp[v:hi + 1]
-            cand = [x + w for x in dp[:hi + 1 - v]]
-            dp[v:hi + 1] = list(map(min, seg, cand))
+            dp[v:hi + 1] = [a if a <= b + w else b + w
+                            for a, b in zip(dp[v:hi + 1], dp[:hi + 1 - v])]
             continue
         grp.sort()
         P = [0]
@@ -88,12 +84,18 @@ def dp_value(ws, vs, W, V):
     return ans
 
 
-def pareto(ws, vs, W):
+def pareto(ws, vs, W, budget=None):
     # Nondominated (weight, value) frontier, weights ascending, values
     # strictly increasing. Merge the frontier with its shift by each item.
+    # With a budget (merge steps), return None once the projected total
+    # work exceeds it, so the caller can fall back to a DP.
     pw = [0]
     pv = [0]
-    for w, v in zip(ws, vs):
+    steps = 0
+    n = len(ws)
+    for idx in range(n):
+        w = ws[idx]
+        v = vs[idx]
         nw = []
         nv = []
         i = 0
@@ -121,6 +123,10 @@ def pareto(ws, vs, W):
                 best = cv
         pw = nw
         pv = nv
+        if budget is not None:
+            steps += 2 * m
+            if steps + 2 * len(pw) * (n - idx - 1) > budget:
+                return None
     return pv[-1]
 
 
@@ -161,12 +167,14 @@ def solve_case(items, W):
     # items: list of (w, v) usable (w <= W, v > 0), unsorted.
     if not items:
         return 0
-    items.sort(key=lambda p: (p[0], -p[1]))
+    items = [(w, -v) for w, v in items]
+    items.sort()
     # Keep only the top W//w values per weight: more copies can never fit.
     ws = []
     vs = []
     tw = 0
     tv = 0
+    cells_cap = 0
     i = 0
     n0 = len(items)
     while i < n0:
@@ -174,11 +182,12 @@ def solve_case(items, W):
         keep = W // w
         j = i
         while j < n0 and items[j][0] == w and keep:
-            v = items[j][1]
+            v = -items[j][1]
             ws.append(w)
             vs.append(v)
             tw += w
             tv += v
+            cells_cap += W if tw > W else tw
             keep -= 1
             j += 1
         while j < n0 and items[j][0] == w:
@@ -187,21 +196,44 @@ def solve_case(items, W):
     if tw <= W:
         return tv
     n = len(ws)
-    # Cost model (calibrated constants, in rough cell units).
-    cap_cost = n * W
-    val_cost = n * tv
+    # Cost model in DP-cell units (calibrated against local benchmarks).
+    cells_cap += n * 20
+    groups = {}
+    for w, v in zip(ws, vs):
+        g = groups.get(v)
+        if g is None:
+            groups[v] = [w]
+        else:
+            g.append(w)
+    cells_val = len(groups) * 20
+    cumv = 0
+    for v, grp in groups.items():
+        cumv += v * len(grp)
+        cells_val += (tv if cumv > tv else cumv) * (1 if len(grp) == 1 else 2)
     if n <= 34:
-        mitm_cost = (1 << (n // 2 + 1)) * 3
+        cells_mitm = (1 << (n // 2)) * 10 + n * 15
     else:
-        mitm_cost = None
-    if mitm_cost is not None and mitm_cost <= cap_cost and mitm_cost <= val_cost:
-        return mitm(ws, vs, W)
-    if cap_cost > 4000000 and val_cost > 4000000:
+        cells_mitm = None
+    best = cells_cap
+    method = 0
+    if cells_val < best:
+        best = cells_val
+        method = 1
+    if cells_mitm is not None and cells_mitm < best:
+        best = cells_mitm
+        method = 2
+    if best > 4000000 and cells_mitm is None:
         # Outside the stated bounds; the frontier method stays exact.
         return pareto(ws, vs, W)
-    if cap_cost <= val_cost:
+    if best >= 3000:
+        ans = pareto(ws, vs, W, budget=int(best * 0.2) + 1500)
+        if ans is not None:
+            return ans
+    if method == 0:
         return dp_capacity(ws, vs, W)
-    return dp_value(ws, vs, W, tv)
+    if method == 1:
+        return dp_value(ws, vs, W, tv, groups)
+    return mitm(ws, vs, W)
 
 
 def main():
